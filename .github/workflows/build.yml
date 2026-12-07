@@ -1,1 +1,47 @@
 
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        if: hashFiles('project.zip') != ''
+        run: unzip -q project.zip -d src
+
+      - uses: actions/setup-java@v4
+        if: hashFiles('project.zip') != ''
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v3
+        if: hashFiles('project.zip') != ''
+        with:
+          gradle-version: "8.5"
+
+      - name: Build debug APK
+        if: hashFiles('project.zip') != ''
+        run: gradle -p src :app:assembleDebug --no-daemon
+
+      - name: Publish APK to the latest release
+        if: hashFiles('project.zip') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp src/app/build/outputs/apk/debug/app-debug.apk WordGridBattleRoyale.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest WordGridBattleRoyale.apk \
+            --title "Latest build" \
+            --notes "Debug APK built from commit ${{ github.sha }}" \
+            --target "${{ github.sha }}"
+            
