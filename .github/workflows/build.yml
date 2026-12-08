@@ -14,6 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Unpack project.zip if the project is still zipped
+        run: |
+          if [ ! -f settings.gradle.kts ]; then
+            Z=$(ls *.zip 2>/dev/null | head -n1)
+            if [ -z "$Z" ]; then echo "No settings.gradle.kts and no .zip in the repo root"; ls -la; exit 1; fi
+            echo "Unpacking $Z"
+            unzip -q -o "$Z" -d _proj
+            D=$(dirname "$(find _proj -name settings.gradle.kts | head -n1)")
+            cp -a "$D"/. .
+            rm -rf _proj
+          fi
+          ls -la
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
