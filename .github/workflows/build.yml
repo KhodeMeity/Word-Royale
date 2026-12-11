@@ -1,57 +1,104 @@
 name: Build APK
 
+# Upload a project .zip to the repo root (Add file > Upload files) and push/commit it:
+# this workflow unpacks it over the project, builds the debug APK and publishes a new Release.
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write   # needed to commit the extracted files and to create the Release
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unpack project.zip if the project is still zipped
+      - name: Extract uploaded zip(s) into the project
+        shell: bash
         run: |
-          if [ ! -f settings.gradle.kts ]; then
-            Z=$(ls *.zip 2>/dev/null | head -n1)
-            if [ -z "$Z" ]; then echo "No settings.gradle.kts and no .zip in the repo root"; ls -la; exit 1; fi
-            echo "Unpacking $Z"
-            unzip -q -o "$Z" -d _proj
-            D=$(dirname "$(find _proj -name settings.gradle.kts | head -n1)")
-            cp -a "$D"/. .
-            rm -rf _proj
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(./*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "No .zip in the repo root - building the project as it is."
+            exit 0
           fi
-          ls -la
+          for z in "${zips[@]}"; do
+            echo "Extracting $z"
+            tmp=$(mktemp -d)
+            unzip -q -o "$z" -d "$tmp"
+            rm -rf "$tmp/__MACOSX"
+            # If everything is wrapped in a single folder, step into it.
+            mapfile -t top < <(find "$tmp" -mindepth 1 -maxdepth 1)
+            src="$tmp"
+            if [ ${#top[@]} -eq 1 ] && [ -d "${top[0]}" ]; then src="${top[0]}"; fi
+            # Overlay on the project: replaces same-named files, keeps everything else.
+            # .github is never touched (a workflow cannot rewrite itself with the default token).
+            rsync -a --exclude='.git' --exclude='.github' "$src"/ ./
+            rm -f "$z"
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Zip brought no changes."
+          else
+            git commit -m "Apply uploaded project zip"
+            git push
+          fi
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v3
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.5"
+          gradle-version: '8.5'
 
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --no-daemon
+      - name: Build debug APK (retries when Maven Central answers 429)
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            if gradle assembleDebug --no-daemon --stacktrace \
+                 -Dorg.gradle.internal.repository.max.retries=10 \
+                 -Dorg.gradle.internal.repository.initial.backoff=2000; then
+              exit 0
+            fi
+            echo "Build failed (attempt $i of 3)."
+            [ "$i" -lt 3 ] && sleep 60
+          done
+          exit 1
 
-      - name: Keep APK as workflow artifact
-        uses: actions/upload-artifact@v4
+      - name: Name the APK
+        id: apk
+        shell: bash
+        run: |
+          apk=$(find app/build/outputs/apk -name '*.apk' | head -n1)
+          test -n "$apk"
+          out="WordRoyale-build-${{ github.run_number }}.apk"
+          cp "$apk" "$out"
+          echo "file=$out" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: WordGridBattleRoyale-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: WordRoyale-build-${{ github.run_number }}
+          path: ${{ steps.apk.outputs.file }}
 
-      - name: Publish APK to the "latest" release
+      - name: Publish a new Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk WordGridBattleRoyale.apk
-          gh release delete latest --yes --cleanup-tag || true
-          gh release create latest WordGridBattleRoyale.apk \
-            --title "Latest build" \
-            --notes "Debug APK built from commit ${{ github.sha }}" \
-            --target "${{ github.sha }}"
+          gh release create "build-${{ github.run_number }}" "${{ steps.apk.outputs.file }}" \
+            --target "$(git rev-parse HEAD)" \
+            --title "Word Royale build ${{ github.run_number }}" \
+            --notes "Debug APK built from commit $(git rev-parse --short HEAD)."
