@@ -64,17 +64,24 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Build debug APK (retries when Maven Central answers 429)
+      - name: Build debug APK (retries only on network errors)
         shell: bash
         run: |
+          set -o pipefail
           for i in 1 2 3; do
-            if gradle assembleDebug --no-daemon --stacktrace \
+            if gradle assembleDebug --no-daemon --console=plain \
                  -Dorg.gradle.internal.repository.max.retries=10 \
-                 -Dorg.gradle.internal.repository.initial.backoff=2000; then
+                 -Dorg.gradle.internal.repository.initial.backoff=2000 2>&1 | tee build.log; then
               exit 0
             fi
-            echo "Build failed (attempt $i of 3)."
-            [ "$i" -lt 3 ] && sleep 60
+            # Put the real compiler errors (lines starting with "e: ") into the run's Annotations box.
+            grep -E '^e: ' build.log | head -30 | sed 's/^/::error::/' || true
+            if grep -qE 'Too Many Requests|Could not resolve|Could not GET|Connection reset|timed out' build.log && [ "$i" -lt 3 ]; then
+              echo "Network problem (attempt $i of 3), retrying in 60s..."
+              sleep 60
+            else
+              break
+            fi
           done
           exit 1
 
